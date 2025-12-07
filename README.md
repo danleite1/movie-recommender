@@ -152,9 +152,21 @@ Isso garante que filmes do mesmo **Gênero** (peso 50%) tenham prioridade na rec
 
 ---
 
+## 🤝 Contribuição
+
+Contribuições são bem-vindas! Como este é um projeto pessoal de portfólio:
+1.  O uso e estudo do código são livres (Licença MIT).
+2.  **Qualquer alteração ou melhoria deve ser submetida via Pull Request (PR)**.
+3.  Todas as PRs serão analisadas e necessitam de aprovação antes do merge.
+
+## 📄 Licença
+
+Este projeto é distribuído sob a [Licença MIT](LICENSE).
+
+Você pode usar, copiar, modificar e distribuir este software, desde que mantenha a atribuição ao autor original (**Daniel Leite**) e inclua o arquivo de licença original.
+
+---
+
 ## 👤 Autor
 
-Desenvolvido por **[Seu Nome]** como parte de portfólio em Data Science e Machine Learning.
-
-*   [LinkedIn](https://linkedin.com/in/seu-perfil)
-*   [GitHub](https://github.com/seu-usuario)
+Desenvolvido por **Daniel Leite** como parte de portfólio em Data Science e Machine Learning.
