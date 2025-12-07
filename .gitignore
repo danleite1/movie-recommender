@@ -1,0 +1,6 @@
+.env
+/venv
+artigo_medium.md
+/src/__pycache__
+__pycache__/
+*.pyc
