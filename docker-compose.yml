@@ -1,0 +1,56 @@
+services:
+  trainer:
+    build:
+      context: .
+      target: trainer
+    command:
+      - python
+      - -m
+      - scripts.train_model
+      - --movies
+      - data/tmdb_5000_movies.csv
+      - --credits
+      - data/tmdb_5000_credits.csv
+      - --output
+      - /artifacts
+    volumes:
+      - model-artifacts:/artifacts
+
+  api:
+    build:
+      context: .
+      target: api
+    environment:
+      ARTIFACT_DIR: /artifacts
+      TMDB_API_KEY: ${TMDB_API_KEY:-}
+    ports:
+      - "8000:8000"
+    volumes:
+      - model-artifacts:/artifacts:ro
+    depends_on:
+      trainer:
+        condition: service_completed_successfully
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import json,urllib.request; data=json.load(urllib.request.urlopen('http://localhost:8000/health')); assert data['model_loaded']"
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  frontend:
+    build:
+      context: .
+      target: frontend
+    environment:
+      API_BASE_URL: http://api:8000
+    ports:
+      - "8501:8501"
+    depends_on:
+      api:
+        condition: service_healthy
+
+volumes:
+  model-artifacts:
