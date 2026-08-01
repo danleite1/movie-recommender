@@ -1,126 +1,170 @@
-import pandas as pd
+"""ETL and feature preparation for the movie catalog."""
+
+from __future__ import annotations
+
 import ast
-from typing import List, Dict, Any
+from pathlib import Path
+from typing import Any
+
+import pandas as pd
+
 
 class DataProcessor:
-    """
-    Classe responsável pelo carregamento, limpeza e engenharia de atributos dos dados de filmes.
-    """
+    """Load, validate and prepare the raw TMDB CSV files."""
 
-    def __init__(self, movies_path: str, credits_path: str):
-        """
-        Inicializa o processador de dados.
+    MOVIES_REQUIRED = {
+        "id",
+        "title",
+        "overview",
+        "genres",
+        "keywords",
+        "release_date",
+        "vote_average",
+        "vote_count",
+        "popularity",
+    }
+    CREDITS_REQUIRED = {"movie_id", "cast", "crew"}
+
+    def __init__(self, movies_path: str | Path, credits_path: str | Path) -> None:
+        """Initialize the processor with raw dataset paths.
 
         Args:
-            movies_path (str): Caminho para o arquivo CSV de filmes.
-            credits_path (str): Caminho para o arquivo CSV de créditos.
+            movies_path: Path to the TMDB movies CSV.
+            credits_path: Path to the TMDB credits CSV.
         """
-        self.movies_path = movies_path
-        self.credits_path = credits_path
-        self.df = None
+        self.movies_path = Path(movies_path)
+        self.credits_path = Path(credits_path)
+        self.df: pd.DataFrame | None = None
 
     def load_data(self) -> pd.DataFrame:
-        """
-        Carrega e funde os datasets de filmes e créditos.
+        """Load, validate and merge movies and credits.
 
         Returns:
-            pd.DataFrame: DataFrame fundido e pronto para processamento inicial.
+            A merged dataframe with one row per movie.
+
+        Raises:
+            FileNotFoundError: If an input file does not exist.
+            ValueError: If schemas, identifiers or cardinality are invalid.
         """
+        for path in (self.movies_path, self.credits_path):
+            if not path.is_file():
+                raise FileNotFoundError(f"Arquivo de dados não encontrado: {path}")
+
         movies = pd.read_csv(self.movies_path)
         credits = pd.read_csv(self.credits_path)
-        
-        # Merge baseado no ID e título (o dataset do Kaggle usa 'id' em movies e 'movie_id' em credits)
-        # Vamos renomear para facilitar ou usar left_on/right_on
-        credits.rename(columns={'movie_id': 'id'}, inplace=True)
-        
-        self.df = movies.merge(credits, on='id')
-        return self.df
+        self._validate_columns(movies, self.MOVIES_REQUIRED, "movies")
+        self._validate_columns(credits, self.CREDITS_REQUIRED, "credits")
+        self._validate_ids(movies, "id", "movies")
+        self._validate_ids(credits, "movie_id", "credits")
+
+        if (
+            movies["title"].isna().any()
+            or movies["title"].astype(str).str.strip().eq("").any()
+        ):
+            raise ValueError("A coluna movies.title contém valores ausentes ou vazios")
+
+        credits = credits[["movie_id", "cast", "crew"]].rename(
+            columns={"movie_id": "id"}
+        )
+        merged = movies.merge(credits, on="id", how="inner", validate="one_to_one")
+        if len(merged) != len(movies):
+            missing = sorted(set(movies["id"]) - set(merged["id"]))
+            raise ValueError(f"Filmes sem créditos correspondentes: {missing[:10]}")
+        self.df = merged
+        return merged
 
     def prepare_data(self) -> pd.DataFrame:
-        """
-        Executa o pipeline completo de preparação de dados:
-        1. Seleção de colunas relevantes.
-        2. Tratamento de valores nulos.
-        3. Extração de informações de colunas JSON (genres, keywords, cast, crew).
-        4. Criação da 'soup' (texto concatenado para vetorização).
+        """Create catalog metadata and normalized feature text.
 
         Returns:
-            pd.DataFrame: DataFrame processado contendo a coluna 'soup'.
+            A dataframe ready for offline vectorization and Parquet export.
         """
-        if self.df is None:
-            self.load_data()
+        source = self.df.copy() if self.df is not None else self.load_data().copy()
 
-        # Selecionar colunas de interesse
-        # id, title_x (vamos renomear para title), overview, genres, keywords, cast, crew
-        self.df = self.df[['id', 'title_x', 'overview', 'genres', 'keywords', 'cast', 'crew']]
-        self.df.rename(columns={'title_x': 'title'}, inplace=True)
-        
-        # Remover filmes sem overview (essencial para content-based)
-        self.df.dropna(subset=['overview'], inplace=True)
+        parsed_genres: list[list[str]] = []
+        parsed_keywords: list[list[str]] = []
+        parsed_cast: list[list[str]] = []
+        parsed_directors: list[list[str]] = []
+        for row in source.itertuples(index=False):
+            movie_id = int(row.id)
+            genres = self._extract_names(row.genres, "genres", movie_id)
+            keywords = self._extract_names(row.keywords, "keywords", movie_id)
+            cast = self._extract_names(row.cast, "cast", movie_id)[:3]
+            crew = self._parse_records(row.crew, "crew", movie_id)
+            directors = [
+                str(item["name"])
+                for item in crew
+                if item.get("job") == "Director" and item.get("name")
+            ][:1]
+            parsed_genres.append(genres)
+            parsed_keywords.append(keywords)
+            parsed_cast.append(cast)
+            parsed_directors.append(directors)
 
-        # Aplicar transformações nas colunas JSON
-        self.df['genres'] = self.df['genres'].apply(self._convert)
-        self.df['keywords'] = self.df['keywords'].apply(self._convert)
-        self.df['cast'] = self.df['cast'].apply(self._convert_cast)
-        self.df['crew'] = self.df['crew'].apply(self._fetch_director)
-        
-        # Converter overview de string para lista para facilitar concatenação
-        self.df['overview'] = self.df['overview'].apply(lambda x: x.split())
+        release_dates = pd.to_datetime(source["release_date"], errors="coerce")
+        catalog = pd.DataFrame(
+            {
+                "id": source["id"].astype("int64"),
+                "title": source["title"].astype(str).str.strip(),
+                "overview": source["overview"].fillna("").astype(str).str.strip(),
+                "genres": parsed_genres,
+                "release_year": release_dates.dt.year.astype("Int64"),
+                "rating": pd.to_numeric(source["vote_average"], errors="coerce").fillna(
+                    0.0
+                ),
+                "vote_count": pd.to_numeric(source["vote_count"], errors="coerce")
+                .fillna(0)
+                .astype("int64"),
+                "popularity": pd.to_numeric(
+                    source["popularity"], errors="coerce"
+                ).fillna(0.0),
+                "overview_str": source["overview"].fillna("").astype(str),
+                "genres_str": [self._tokens(values) for values in parsed_genres],
+                "keywords_str": [self._tokens(values) for values in parsed_keywords],
+                "cast_str": [self._tokens(values) for values in parsed_cast],
+                "crew_str": [self._tokens(values) for values in parsed_directors],
+            }
+        )
+        return catalog.reset_index(drop=True)
 
-        # Limpeza de texto (remover espaços para criar tokens únicos, ex: 'Science Fiction' -> 'ScienceFiction')
-        self._clean_features()
+    @staticmethod
+    def _validate_columns(
+        frame: pd.DataFrame, required: set[str], dataset_name: str
+    ) -> None:
+        missing = sorted(required - set(frame.columns))
+        if missing:
+            raise ValueError(f"Colunas ausentes em {dataset_name}: {missing}")
 
-        # Preparar colunas individuais para o modelo (converter listas para strings)
-        self.df['overview_str'] = self.df['overview'].apply(lambda x: " ".join(x))
-        self.df['genres_str'] = self.df['genres'].apply(lambda x: " ".join(x))
-        self.df['keywords_str'] = self.df['keywords'].apply(lambda x: " ".join(x))
-        self.df['cast_str'] = self.df['cast'].apply(lambda x: " ".join(x))
-        self.df['crew_str'] = self.df['crew'].apply(lambda x: " ".join(x))
-        
-        # Retornar todas as colunas necessárias para os vetores individuais
-        return self.df[['id', 'title', 'overview_str', 'genres_str', 'keywords_str', 'cast_str', 'crew_str']]
+    @staticmethod
+    def _validate_ids(frame: pd.DataFrame, column: str, dataset_name: str) -> None:
+        if frame[column].isna().any():
+            raise ValueError(f"{dataset_name}.{column} contém valores ausentes")
+        duplicates = frame.loc[frame[column].duplicated(), column].tolist()
+        if duplicates:
+            raise ValueError(f"IDs duplicados em {dataset_name}: {duplicates[:10]}")
 
-    def _convert(self, obj: str) -> List[str]:
-        """Converte string de lista de dicionários para lista de nomes."""
-        L = []
-        try:
-            for i in ast.literal_eval(obj):
-                L.append(i['name'])
-        except (ValueError, SyntaxError):
+    def _extract_names(self, value: Any, column: str, movie_id: int) -> list[str]:
+        records = self._parse_records(value, column, movie_id)
+        return [str(item["name"]) for item in records if item.get("name")]
+
+    @staticmethod
+    def _parse_records(value: Any, column: str, movie_id: int) -> list[dict[str, Any]]:
+        if pd.isna(value) or value == "":
             return []
-        return L
-
-    def _convert_cast(self, obj: str) -> List[str]:
-        """Pega os top 3 atores."""
-        L = []
-        counter = 0
         try:
-            for i in ast.literal_eval(obj):
-                if counter != 3:
-                    L.append(i['name'])
-                    counter += 1
-                else:
-                    break
-        except (ValueError, SyntaxError):
-            return []
-        return L
+            parsed = ast.literal_eval(str(value))
+        except (ValueError, SyntaxError) as exc:
+            raise ValueError(
+                f"JSON inválido na coluna {column} para movie_id={movie_id}"
+            ) from exc
+        if not isinstance(parsed, list) or not all(
+            isinstance(item, dict) for item in parsed
+        ):
+            raise ValueError(
+                f"Estrutura inválida na coluna {column} para movie_id={movie_id}"
+            )
+        return parsed
 
-    def _fetch_director(self, obj: str) -> List[str]:
-        """Extrai o nome do diretor."""
-        L = []
-        try:
-            for i in ast.literal_eval(obj):
-                if i['job'] == 'Director':
-                    L.append(i['name'])
-                    break
-        except (ValueError, SyntaxError):
-            return []
-        return L
-
-    def _clean_features(self):
-        """Remove espaços dos nomes para criar identificadores únicos."""
-        features = ['cast', 'crew', 'genres', 'keywords']
-        for feature in features:
-            self.df[feature] = self.df[feature].apply(lambda x: [str.lower(i.replace(" ", "")) for i in x])
-
-
+    @staticmethod
+    def _tokens(values: list[str]) -> str:
+        return " ".join(value.replace(" ", "").lower() for value in values)

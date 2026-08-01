@@ -1,120 +1,201 @@
+"""Online FAISS inference over precomputed movie artifacts."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from pathlib import Path
+from typing import Any
+
+import faiss
 import pandas as pd
-import numpy as np
-from sklearn.feature_extraction.text import TfidfVectorizer, CountVectorizer
-from sklearn.metrics.pairwise import cosine_similarity
-from typing import List, Tuple, Any
+
+
+class ArtifactError(RuntimeError):
+    """Raised when model artifacts are missing, corrupt or incompatible."""
+
 
 class RecommenderModel:
-    """
-    Modelo de recomendação baseado em conteúdo com pesos percentuais para cada atributo.
-    """
+    """Read-only recommendation model backed by a FAISS IndexFlatIP index."""
 
-    # Definição dos Pesos
-    WEIGHTS = {
-        'keywords': 0.10,
-        'genres': 0.50,
-        'overview': 0.30,
-        'crew': 0.05,
-        'cast': 0.05
-    }
+    REQUIRED_FILES = ("movies.parquet", "index.faiss", "pipeline.joblib")
 
-    def __init__(self):
-        """
-        Inicializa os vetorizadores para cada feature.
-        """
-        # Overview é texto livre, Tfidf funciona melhor
-        self.tfidf_overview = TfidfVectorizer(stop_words='english')
-        
-        # Tags (genres, keywords, cast, crew) funcionam bem com CountVectorizer
-        self.count_genres = CountVectorizer(stop_words='english')
-        self.count_keywords = CountVectorizer(stop_words='english')
-        self.count_cast = CountVectorizer(stop_words='english')
-        self.count_crew = CountVectorizer(stop_words='english')
-        
-        # Matriz de similaridade combinada
-        self.final_sim_matrix = None
-        self.df = None
-        self.indices = None
+    def __init__(self, artifact_dir: str | Path = "artifacts") -> None:
+        """Load and validate all online inference artifacts."""
+        self.artifact_dir = Path(artifact_dir)
+        self.manifest = self._load_manifest()
+        self._verify_artifacts()
+        self.df = pd.read_parquet(self.artifact_dir / "movies.parquet")
+        self.index = faiss.read_index(str(self.artifact_dir / "index.faiss"))
+        self._validate_consistency()
+        self._id_to_position = {
+            int(movie_id): position for position, movie_id in enumerate(self.df["id"])
+        }
 
-    def fit(self, data: pd.DataFrame):
-        """
-        Treina o modelo calculando 5 matrizes de similaridade e combinando-as.
-        """
-        self.df = data.reset_index(drop=True)
-        print("Treinando modelo multi-feature...")
+    @property
+    def version(self) -> str:
+        """Return the loaded artifact version."""
+        return str(self.manifest["version"])
 
-        # 1. Calcular Matrizes Individuais
-        # Keywords
-        print("...Processando Keywords")
-        tfidf_keywords = self.count_keywords.fit_transform(self.df['keywords_str'])
-        sim_keywords = cosine_similarity(tfidf_keywords, tfidf_keywords)
+    def has_movie(self, movie_id: int) -> bool:
+        """Return whether the catalog contains a movie ID."""
+        return movie_id in self._id_to_position
 
-        # Genres
-        print("...Processando Genres")
-        tfidf_genres = self.count_genres.fit_transform(self.df['genres_str'])
-        sim_genres = cosine_similarity(tfidf_genres, tfidf_genres)
+    def recommend(
+        self,
+        movie_id: int,
+        top_k: int = 5,
+        year_min: int | None = None,
+        year_max: int | None = None,
+        genre: str | None = None,
+        min_rating: float | None = None,
+    ) -> list[dict[str, Any]]:
+        """Return filtered nearest neighbours for an existing movie ID."""
+        if movie_id not in self._id_to_position:
+            raise KeyError(movie_id)
+        if not 1 <= top_k <= 50:
+            raise ValueError("top_k deve estar entre 1 e 50")
+        if year_min is not None and year_max is not None and year_min > year_max:
+            raise ValueError("year_min não pode ser maior que year_max")
 
-        # Overview
-        print("...Processando Overview")
-        tfidf_overview = self.tfidf_overview.fit_transform(self.df['overview_str'])
-        sim_overview = cosine_similarity(tfidf_overview, tfidf_overview)
+        source_position = self._id_to_position[movie_id]
+        query = self.index.reconstruct(source_position).reshape(1, -1)
+        total = self.index.ntotal
+        candidate_count = min(max(top_k * 10, 50), total)
+        results: list[dict[str, Any]] = []
 
-        # Cast
-        print("...Processando Cast")
-        tfidf_cast = self.count_cast.fit_transform(self.df['cast_str'])
-        sim_cast = cosine_similarity(tfidf_cast, tfidf_cast)
-
-        # Crew
-        print("...Processando Crew")
-        tfidf_crew = self.count_crew.fit_transform(self.df['crew_str'])
-        sim_crew = cosine_similarity(tfidf_crew, tfidf_crew)
-
-        # 2. Calcular Média Ponderada
-        print("Calculando similaridade ponderada final...")
-        self.final_sim_matrix = (
-            sim_keywords * self.WEIGHTS['keywords'] +
-            sim_genres   * self.WEIGHTS['genres'] +
-            sim_overview * self.WEIGHTS['overview'] +
-            sim_crew     * self.WEIGHTS['crew'] +
-            sim_cast     * self.WEIGHTS['cast']
-        )
-        
-        # Cria um mapeamento reverso de títulos para índices
-        self.indices = pd.Series(self.df.index, index=self.df['title']).drop_duplicates()
-        print("Modelo treinado com sucesso.")
-
-    def predict(self, title: str, top_k: int = 5) -> pd.DataFrame:
-        """
-        Recomenda filmes similares dado um título de filme.
-        """
-        if self.indices is None or title not in self.indices:
-            print(f"Filme '{title}' não encontrado no índice.")
-            return pd.DataFrame()
-
-        idx = self.indices[title]
-
-        # Pega as pontuações de similaridade da matriz final
-        sim_scores = list(enumerate(self.final_sim_matrix[idx]))
-
-        # Ordena os filmes baseados na pontuação de similaridade
-        sim_scores = sorted(sim_scores, key=lambda x: x[1], reverse=True)
-
-        # Filtrar resultados
-        # 1. Remover o próprio filme (indice zero, score ~1.0) e filmes com similaridade excessiva (prováveis sequências)
-        # 2. Manter apenas os top_k
-        filtered_scores = []
-        for i, score in sim_scores:
-            # Pula o próprio filme
-            if i == idx:
-                continue
-            # Pula filmes "muito iguais" (sequências diretas geralmente tem score > 0.95 com essa config)
-            if score > 0.95:
-                continue
-            
-            filtered_scores.append((i, score))
-            if len(filtered_scores) == top_k:
+        while candidate_count > 0:
+            scores, positions = self.index.search(query, candidate_count)
+            results = self._filter_candidates(
+                source_position,
+                positions[0],
+                scores[0],
+                top_k,
+                year_min,
+                year_max,
+                genre,
+                min_rating,
+            )
+            if len(results) >= top_k or candidate_count >= total:
                 break
+            candidate_count = min(candidate_count * 2, total)
+        return results
 
-        movie_indices = [i[0] for i in filtered_scores]
+    def search_movies(
+        self, query: str | None = None, limit: int = 20
+    ) -> list[dict[str, Any]]:
+        """Search catalog titles or return popular movies."""
+        if not 1 <= limit <= 50:
+            raise ValueError("limit deve estar entre 1 e 50")
+        matches = self.df
+        if query and query.strip():
+            matches = matches[
+                matches["title"].str.contains(
+                    query.strip(), case=False, regex=False, na=False
+                )
+            ]
+        matches = matches.sort_values(
+            ["popularity", "vote_count"], ascending=[False, False]
+        ).head(limit)
+        return [self._metadata(row) for _, row in matches.iterrows()]
 
-        return self.df.iloc[movie_indices][['title', 'id']]
+    def list_genres(self) -> list[str]:
+        """Return all catalog genres in alphabetical order."""
+        genres = {
+            genre
+            for genre in self.df["genres"].explode().dropna().astype(str).str.strip()
+            if genre
+        }
+        return sorted(genres, key=str.casefold)
+
+    def _filter_candidates(
+        self,
+        source_position: int,
+        positions: Any,
+        scores: Any,
+        top_k: int,
+        year_min: int | None,
+        year_max: int | None,
+        genre: str | None,
+        min_rating: float | None,
+    ) -> list[dict[str, Any]]:
+        selected: list[dict[str, Any]] = []
+        expected_genre = genre.casefold().strip() if genre else None
+        for position, score in zip(positions, scores):
+            position = int(position)
+            score = float(score)
+            if position < 0 or position == source_position or score > 0.95:
+                continue
+            row = self.df.iloc[position]
+            year = self._optional_int(row["release_year"])
+            if year_min is not None and (year is None or year < year_min):
+                continue
+            if year_max is not None and (year is None or year > year_max):
+                continue
+            if min_rating is not None and float(row["rating"]) < min_rating:
+                continue
+            genres = self._genres(row["genres"])
+            if expected_genre and expected_genre not in {
+                str(item).casefold() for item in genres
+            }:
+                continue
+            item = self._metadata(row)
+            item["score"] = score
+            selected.append(item)
+            if len(selected) == top_k:
+                break
+        return selected
+
+    @classmethod
+    def _metadata(cls, row: pd.Series) -> dict[str, Any]:
+        return {
+            "id": int(row["id"]),
+            "title": str(row["title"]),
+            "release_year": cls._optional_int(row["release_year"]),
+            "rating": float(row["rating"]),
+            "genres": cls._genres(row["genres"]),
+        }
+
+    @staticmethod
+    def _optional_int(value: Any) -> int | None:
+        return None if pd.isna(value) else int(value)
+
+    @staticmethod
+    def _genres(value: Any) -> list[str]:
+        if value is None:
+            return []
+        if isinstance(value, str):
+            return [value]
+        return [str(item) for item in list(value)]
+
+    def _load_manifest(self) -> dict[str, Any]:
+        path = self.artifact_dir / "manifest.json"
+        if not path.is_file():
+            raise ArtifactError(f"Manifesto não encontrado: {path}")
+        try:
+            return json.loads(path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError) as exc:
+            raise ArtifactError(f"Manifesto inválido: {path}") from exc
+
+    def _verify_artifacts(self) -> None:
+        checksums = self.manifest.get("checksums", {})
+        for name in self.REQUIRED_FILES:
+            path = self.artifact_dir / name
+            if not path.is_file():
+                raise ArtifactError(f"Artefato ausente: {path}")
+            expected = checksums.get(name)
+            actual = hashlib.sha256(path.read_bytes()).hexdigest()
+            if not expected or actual != expected:
+                raise ArtifactError(f"Checksum inválido para {name}")
+
+    def _validate_consistency(self) -> None:
+        expected_rows = int(self.manifest.get("movie_count", -1))
+        expected_dim = int(self.manifest.get("dimension", -1))
+        if len(self.df) != expected_rows or self.index.ntotal != expected_rows:
+            raise ArtifactError(
+                "Catálogo, manifesto e índice possuem tamanhos diferentes"
+            )
+        if self.index.d != expected_dim:
+            raise ArtifactError("Dimensão do índice difere do manifesto")
+        if self.df["id"].duplicated().any():
+            raise ArtifactError("Catálogo processado contém IDs duplicados")
